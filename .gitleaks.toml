@@ -1,0 +1,18 @@
+title = "myenergy-db secret scanning"
+
+[extend]
+useDefault = true
+
+# Keep real and historical credentials visible. Add only narrowly scoped,
+# reviewed test-fixture exceptions; never ignore entire credential files.
+
+# Reviewed public client JWT payloads with role=anon. Privileged roles remain scanned.
+[[rules]]
+id = "jwt"
+[[rules.allowlists]]
+description = "Known public anonymous client keys (exact payloads only)"
+regexes = [
+  '''^[^.]+\.eyAgCiAgICAicm9sZSI6ICJhbm9uIiwKICAgICJpc3MiOiAic3VwYWJhc2UtZGVtbyIsCiAgICAiaWF0IjogMTY0MTc2OTIwMCwKICAgICJleHAiOiAxNzk5NTM1NjAwCn0\.[^.]+$''',
+  '''^[^.]+\.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6ImFub24iLCJleHAiOjE5ODM4MTI5OTZ9\.[^.]+$''',
+  '''^[^.]+\.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJremdyeHNzdXRjd3JhdWFhemp6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE2NzY1MDgwNTgsImV4cCI6MTk5MjA4NDA1OH0\.[^.]+$''',
+]
