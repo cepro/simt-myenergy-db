@@ -11,6 +11,9 @@ CREATE ROLE supabase_auth_admin WITH NOINHERIT CREATEROLE;
 CREATE ROLE grafanareader  WITH NOLOGIN;
 CREATE ROLE tableau        WITH NOLOGIN;
 CREATE ROLE flows          WITH NOLOGIN;
+-- flows-db 0007 creates this one (if missing); 0035 grants to it. Stubbed here
+-- so CI doesn't depend on which flows-db commit it checks out.
+CREATE ROLE interval_import WITH LOGIN;
 
 -- PostgREST role hierarchy
 GRANT anon              TO authenticator;
