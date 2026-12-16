@@ -4,7 +4,7 @@ CREATE EXTENSION IF NOT EXISTS pgtap SCHEMA extensions;
 
 SET search_path TO myenergy, extensions, public;
 
-SELECT plan(30);
+SELECT plan(38);
 
 SELECT is((SELECT current_role), 'tsdbadmin', 'initial role');
 
@@ -101,6 +101,85 @@ SELECT ok(
     NOT has_schema_privilege('interval_import', 'myenergy', 'CREATE'),
     'interval_import cannot create objects in myenergy'
 );
+
+--
+-- The five JWT-claim lookups (SECURITY DEFINER, read the session's email
+-- claim) are no longer PUBLIC: the USAGE on myenergy above must not let
+-- interval_import map an email to a customer's ids. The roles the RLS
+-- policies apply to keep them.
+--
+
+CREATE TEMP TABLE jwt_lookups AS
+SELECT unnest(ARRAY['myenergy.customer()', 'myenergy.accounts()',
+                    'myenergy.properties_by_account()', 'myenergy.properties_owned()',
+                    'myenergy.circuits()']::regprocedure[]) AS fn;
+
+SELECT ok(
+    NOT EXISTS (SELECT 1 FROM jwt_lookups l, pg_proc p, aclexplode(p.proacl) a
+                WHERE p.oid = l.fn AND a.privilege_type = 'EXECUTE' AND a.grantee = 0),
+    'PUBLIC cannot execute the JWT-claim lookups'
+);
+
+SELECT ok(
+    NOT EXISTS (SELECT 1 FROM jwt_lookups l
+                WHERE has_function_privilege('interval_import', l.fn, 'EXECUTE')),
+    'interval_import cannot execute the JWT-claim lookups'
+);
+
+SELECT ok(
+    NOT EXISTS (SELECT 1 FROM jwt_lookups l,
+                       unnest(ARRAY['authenticated', 'public_backend', 'grafanareader',
+                                    'postgraphile', 'service_role']) r
+                WHERE NOT has_function_privilege(r, l.fn, 'EXECUTE')),
+    'the RLS policy roles (and postgraphile through them) keep the JWT-claim lookups'
+);
+
+-- As interval_import, with a customer's email claim set: refused.
+SET LOCAL ROLE interval_import;
+SELECT set_config('request.jwt.claim.email', 'own11_13@wl.ce', true);
+SAVEPOINT lookups;
+DO $$
+DECLARE
+    fn text;
+    refused int := 0;
+BEGIN
+    FOREACH fn IN ARRAY ARRAY['customer', 'accounts', 'properties_by_account',
+                              'properties_owned', 'circuits'] LOOP
+        BEGIN
+            EXECUTE format('SELECT myenergy.%I()', fn);
+        EXCEPTION WHEN insufficient_privilege THEN
+            refused := refused + 1;
+        END;
+    END LOOP;
+    EXECUTE format('CREATE TEMP TABLE lookup_refused AS SELECT %s AS n', refused);
+END;
+$$;
+RELEASE SAVEPOINT lookups;
+RESET ROLE;
+
+SELECT is((SELECT n FROM lookup_refused), 5,
+          'interval_import with an email claim set is refused all five lookups');
+
+-- The policies that call them still work for their roles.
+SELECT set_config('request.jwt.claim.email', 'own11_13@wl.ce', true);
+SET LOCAL ROLE authenticated;
+CREATE TEMP TABLE policy_authenticated AS
+    SELECT (SELECT count(*) FROM myenergy.properties)
+         + (SELECT count(*) FROM myenergy.customer_accounts) AS n;
+RESET ROLE;
+SET LOCAL ROLE public_backend;
+CREATE TEMP TABLE policy_public_backend AS
+    SELECT count(*) AS n FROM myenergy.properties;
+RESET ROLE;
+-- grafanareader isn't run here: in this build it has no USAGE on schema auth,
+-- so these policies fail for it at auth.email() whatever 0035 does. Its
+-- EXECUTE on the lookups is checked above.
+SELECT set_config('request.jwt.claim.email', NULL, true);
+
+SELECT ok((SELECT n > 0 FROM policy_authenticated),
+          'authenticated: policies calling the lookups still return the customer''s rows');
+SELECT ok((SELECT n > 0 FROM policy_public_backend),
+          'public_backend: policies calling the lookups still work');
 
 SET LOCAL ROLE interval_import;
 SAVEPOINT direct;
@@ -321,6 +400,21 @@ SELECT throws_ok(
     '22023',
     NULL,
     'mid-month rejected with invalid_parameter_value'
+);
+
+-- date_trunc keeps an infinite date as it is, so these need their own check.
+SELECT throws_ok(
+    $$ SELECT * FROM myenergy.sync_and_price_month('-infinity') $$,
+    '22023',
+    NULL,
+    '-infinity rejected with invalid_parameter_value'
+);
+
+SELECT throws_ok(
+    $$ SELECT * FROM myenergy.sync_and_price_month('infinity') $$,
+    '22023',
+    'sync_and_price_month: month must be the first of a month, got infinity',
+    'infinity rejected by the month check, not the completed-month check'
 );
 
 --

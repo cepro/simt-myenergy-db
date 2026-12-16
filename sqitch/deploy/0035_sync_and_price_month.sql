@@ -34,9 +34,24 @@
 --   unpriced_customers - jsonb array of {"customer_id", "esco"} for those,
 --                        ordered by esco then customer_id; [] if none
 --
--- Rejects a month that isn't the first of a month, or that hasn't ended yet
--- (UTC): the job only imports completed months, and pricing a month that is
--- still running would price part of it.
+-- Rejects NULL, +/-infinity (date_trunc keeps an infinite date as it is, so
+-- -infinity would otherwise pass both checks), a date that isn't the first of
+-- a month, and a month that hasn't ended yet (UTC): the job only imports
+-- completed months, and pricing a month that is still running would price
+-- part of it.
+--
+-- Also locks the five JWT-claim lookups (customer(), accounts(),
+-- properties_by_account(), properties_owned(), circuits()) to their real
+-- callers. They are SECURITY DEFINER, read the session's email claim, and
+-- were executable by PUBLIC, so the USAGE on myenergy granted below would let
+-- an interval_import login set request.jwt.claim.email and map a customer's
+-- email to their customer, account, property and circuit ids, then link the
+-- circuits to interval usage it can read in flows. Their callers are the RLS
+-- policies on the myenergy tables, which apply to authenticated,
+-- public_backend and grafanareader (postgraphile inherits from the first
+-- two); anon, authenticated and service_role already have explicit grants
+-- (0000). Every other SECURITY DEFINER function in myenergy that PUBLIC can
+-- execute returns trigger and can't be called directly.
 --
 -- Runs with TimeZone UTC, a fixed search_path, and client_min_messages
 -- warning (monthly_costs_compute raises several NOTICEs per usage row;
@@ -65,7 +80,8 @@ SET "TimeZone" = 'UTC'
 SET client_min_messages = 'warning'
 AS $$
 BEGIN
-    IF p_month IS NULL OR p_month <> date_trunc('month', p_month)::date THEN
+    IF p_month IS NULL OR NOT isfinite(p_month)
+       OR p_month <> date_trunc('month', p_month)::date THEN
         RAISE EXCEPTION 'sync_and_price_month: month must be the first of a month, got %',
             coalesce(p_month::text, 'NULL')
             USING ERRCODE = 'invalid_parameter_value';
@@ -129,6 +145,35 @@ REVOKE ALL ON FUNCTION myenergy.sync_and_price_month(date) FROM PUBLIC;
 -- the schema is needed to call a function in it; it gives no table access.
 GRANT USAGE ON SCHEMA myenergy TO interval_import;
 GRANT EXECUTE ON FUNCTION myenergy.sync_and_price_month(date) TO interval_import;
+
+-- The JWT-claim lookups: callers of the RLS policies only (see above).
+REVOKE EXECUTE ON FUNCTION
+    myenergy.customer(),
+    myenergy.accounts(),
+    myenergy.properties_by_account(),
+    myenergy.properties_owned(),
+    myenergy.circuits()
+    FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION
+    myenergy.customer(),
+    myenergy.accounts(),
+    myenergy.properties_by_account(),
+    myenergy.properties_owned(),
+    myenergy.circuits()
+    TO public_backend;
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'grafanareader') THEN
+        GRANT EXECUTE ON FUNCTION
+            myenergy.customer(),
+            myenergy.accounts(),
+            myenergy.properties_by_account(),
+            myenergy.properties_owned(),
+            myenergy.circuits()
+            TO grafanareader;
+    END IF;
+END
+$$;
 
 COMMENT ON FUNCTION myenergy.sync_and_price_month(date) IS
     'Interval import billing step: sync_flows_monthly_usage_for(month), then monthly_costs_compute(month), then report customers left unpriced. Completed months only. Returns synced, changed, orphaned, priced, unpriced, unpriced_customers. SECURITY DEFINER; executable by interval_import only.';

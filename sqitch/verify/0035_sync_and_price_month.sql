@@ -30,6 +30,30 @@ BEGIN
     IF has_schema_privilege('interval_import', 'myenergy', 'CREATE') THEN
         RAISE EXCEPTION 'interval_import must not have CREATE on schema myenergy';
     END IF;
+
+    -- The JWT-claim lookups: not PUBLIC, not interval_import; still the
+    -- policies' roles.
+    IF EXISTS (SELECT 1
+               FROM pg_catalog.pg_proc p, aclexplode(p.proacl) a
+               WHERE p.oid IN ('myenergy.customer()'::regprocedure,
+                               'myenergy.accounts()'::regprocedure,
+                               'myenergy.properties_by_account()'::regprocedure,
+                               'myenergy.properties_owned()'::regprocedure,
+                               'myenergy.circuits()'::regprocedure)
+                 AND a.privilege_type = 'EXECUTE'
+                 AND a.grantee = 0) THEN
+        RAISE EXCEPTION 'the myenergy JWT-claim lookups must not be executable by PUBLIC';
+    END IF;
+
+    IF has_function_privilege('interval_import', 'myenergy.customer()', 'EXECUTE')
+       OR has_function_privilege('interval_import', 'myenergy.circuits()', 'EXECUTE') THEN
+        RAISE EXCEPTION 'interval_import must not execute the myenergy JWT-claim lookups';
+    END IF;
+
+    IF NOT has_function_privilege('authenticated', 'myenergy.customer()', 'EXECUTE')
+       OR NOT has_function_privilege('public_backend', 'myenergy.customer()', 'EXECUTE') THEN
+        RAISE EXCEPTION 'authenticated and public_backend must execute the myenergy JWT-claim lookups';
+    END IF;
 END;
 $$;
 
